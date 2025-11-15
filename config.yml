@@ -1,0 +1,147 @@
+# Application Configuration
+# This file contains non-sensitive configuration settings
+# Sensitive data should be stored in secrets.yml and environment variables
+
+# Application Settings
+app:
+  name: "Python Flask API Template"
+  version: "1.0.0"
+  description: "A comprehensive Python Flask API template"
+  debug: false
+  testing: false
+
+# Server Configuration
+server:
+  host: "0.0.0.0"
+  port: 5000
+  workers: 4
+  timeout: 30
+  keepalive: 2
+
+# Database Configuration
+database:
+  # Database type: postgresql, mysql, sqlite
+  type: "postgresql"
+  pool_size: 10
+  max_overflow: 20
+  pool_timeout: 30
+  pool_recycle: 3600
+  echo: false  # Set to true for SQL query logging
+
+# Redis Configuration
+redis:
+  host: "localhost"
+  port: 6379
+  db: 0
+  password: null  # Set via environment variable
+  max_connections: 10
+  socket_timeout: 5
+  socket_connect_timeout: 5
+
+# Logging Configuration
+logging:
+  level: "INFO"  # DEBUG, INFO, WARNING, ERROR, CRITICAL
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  file: "logs/app.log"
+  max_bytes: 10485760  # 10MB
+  backup_count: 5
+  console: true
+
+# API Configuration
+api:
+  title: "Python Flask API Template"
+  description: "API documentation for the Flask template"
+  version: "1.0.0"
+  base_path: "/api"
+  cors_origins: ["*"]  # Configure specific origins in production
+  rate_limit: "1000 per hour"
+  pagination:
+    default_page_size: 20
+    max_page_size: 100
+
+# Security Configuration
+security:
+  jwt_expiration: 3600  # 1 hour in seconds
+  password_min_length: 8
+  password_require_special: true
+  password_require_numbers: true
+  password_require_uppercase: true
+  session_timeout: 1800  # 30 minutes
+  max_login_attempts: 5
+  lockout_duration: 900  # 15 minutes
+
+# External Services
+external_services:
+  email:
+    enabled: false
+    provider: "smtp"  # smtp, sendgrid, aws_ses
+    timeout: 30
+  
+  storage:
+    enabled: false
+    provider: "local"  # local, aws_s3, gcp_storage, azure_blob
+    bucket: null
+  
+  monitoring:
+    enabled: false
+    provider: "sentry"  # sentry, datadog, newrelic
+    sample_rate: 1.0
+
+# Feature Flags
+features:
+  user_registration: true
+  email_verification: false
+  password_reset: true
+  two_factor_auth: false
+  api_documentation: true
+  metrics_collection: false
+  caching: false
+
+# Environment-specific overrides
+environments:
+  development:
+    app:
+      debug: true
+    logging:
+      level: "DEBUG"
+    database:
+      echo: true
+    api:
+      cors_origins: ["http://localhost:3000", "http://localhost:8080"]
+  
+  staging:
+    app:
+      debug: false
+    logging:
+      level: "INFO"
+    security:
+      jwt_expiration: 1800  # 30 minutes
+    api:
+      cors_origins: ["https://staging.example.com"]
+  
+  prd:
+    app:
+      debug: false
+    logging:
+      level: "WARNING"
+    server:
+      workers: 8
+    security:
+      jwt_expiration: 900  # 15 minutes
+    api:
+      cors_origins: ["https://example.com"]
+    features:
+      metrics_collection: true
+      caching: true
+
+# Configuration validation rules
+validation:
+  required_fields:
+    - "app.name"
+    - "server.port"
+    - "logging.level"
+  
+  allowed_values:
+    logging.level: ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+    database.type: ["postgresql", "mysql", "sqlite"]
+    app.debug: [true, false]

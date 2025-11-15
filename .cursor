@@ -1,0 +1,109 @@
+# Cursor AI Instructions
+
+## Project Context
+This is a Python Flask API template repository designed for rapid development of REST APIs with comprehensive testing, Docker support, and secrets management.
+
+## Key Technologies
+- **Flask** - Web framework
+- **pytest** - Testing framework
+- **Docker** - Containerization
+- **Postman** - API testing
+- **Pre-commit** - Code quality hooks
+- **YAML** - Configuration management
+
+## Code Style & Standards
+- Follow PEP 8 guidelines
+- Use type hints where appropriate
+- Write comprehensive docstrings
+- Maintain test coverage above 80%
+- Use Black for code formatting
+- Use isort for import organization
+
+## File Organization
+```
+app/
+├── __init__.py          # Flask app factory
+└── routes.py            # API routes
+
+tests/
+├── conftest.py          # Test configuration
+├── test_app.py          # App tests
+└── test_routes.py       # Route tests
+
+config.yml               # Application configuration
+secrets.*.yml            # Environment-specific secrets
+requirements*.txt        # Dependencies
+```
+## Naming conventions
+Use dev, stg, prd whenever possible
+For now, dev is the local developer environment, not a shared one.
+Whe appropriate, dev can use stg endpoints to avoid full replication of infra.
+
+service_names: <service>-[<grouping>]-[<type>]-<env> eg, profile-accounts-api-stg
+          type in [data, api, svc]
+          grouping in accounts, payments, subs...
+
+## Development Workflow
+1. Always run tests before committing
+2. Use pre-commit hooks for code quality
+3. Follow the three-tier configuration system
+4. Keep secrets in environment-specific files
+5. Use Docker for consistent development environment
+
+## Git Flow 
+Branch protections prevent direct push to main or stg 
+Git on-commit hook runs unit tests and linting 
+Git push hook runs e2e tests and API tests 
+PR's are made to a new branch 
+On PR creation github action builds and runs unit and e2e tests 
+Tests can be skipped in code if the problem is mostly with the test 
+Some tests can be skipped in the Github PR at approver's discretion with comments
+Merge to stage deploys the artifact to staging infrastructure
+Tests are run again against deployed stg artifacts
+All is well -> merge stg to main. Test prd
+
+## Testing
+Test accounts should be created and their secrets set in a
+common qa-test project.
+
+## Secrets 
+All secrets under our control should be rotated at least weekly.
+The secrets.<env>.yml file describes the 
+* secret_name (local code reference),
+* secret_hash (using a toolbox sha256)
+* secret_value (only temporary for secret initiation)
+   setup.sh will use this value to create the managed secret and replace
+   remove the secret_value.  pre-commit hook protects secret_value from being committed.
+* The secrets.yml file is then used to create the .env.stg, .env.prd
+files which are also secrets-managed. Any change to a secret triggers
+re-creation of the .env file.   
+
+## API Design Principles
+- All routes start with `/api`
+- Use proper HTTP status codes
+- Include comprehensive error handling
+- Follow RESTful conventions
+- Document endpoints clearly
+
+## Security Considerations
+- Never commit secrets to version control
+- Use environment variables for sensitive data
+- Validate all input data
+- Implement proper CORS configuration
+- Use strong, unique secrets per environment
+- Log all success and failures of security decisions
+- use sha256 hash for all sensitive values
+
+## Testing Guidelines
+- Write unit tests for all business logic
+- Test API endpoints with various scenarios
+- Include error case testing
+- Maintain high test coverage
+- Use fixtures for test data
+
+## Docker Best Practices
+- Use multi-stage builds for production
+- Don't run as root in containers
+- Use .dockerignore to exclude unnecessary files
+- Keep images small and secure
+- Use health checks for production containers

@@ -1,0 +1,72 @@
+# Cursor Instructions
+
+This is a Python Flask API template repository with comprehensive development setup.
+
+## Project Structure
+
+- `app/` - Flask application code
+- `tests/` - Test files
+- `postman/` - API testing collections
+- `secrets/` - Secrets directory (not committed)
+- `config.yml` - Application configuration
+- `secrets.*.yml` - Environment-specific secrets (not committed)
+
+## Development Commands
+
+```bash
+# Setup
+./setup.sh
+
+# Development
+make dev                    # Start with Docker Compose
+python run.py              # Start directly
+
+# Testing
+make test                   # Run tests
+pytest --cov=app          # Run with coverage
+
+# Code Quality
+make format                # Format code
+make lint                  # Run linting
+make pre-commit-install    # Install pre-commit hooks
+
+# Docker
+make docker-build          # Build production image
+make docker-build-dev      # Build development image
+```
+
+## Environment Files
+
+- `config.yml` - Non-sensitive configuration (tracked)
+- `secrets.dev.yml` - Development secrets (not tracked)
+- `secrets.stg.yml` - Staging secrets (not tracked)
+- `secrets.prd.yml` - Production secrets (not tracked)
+- `.env` - Runtime environment variables (not tracked)
+
+## API Endpoints
+
+- `GET /api/health` - Health check
+- `GET /api/hello` - Hello world
+- `GET /api/users` - Get users
+- `POST /api/users` - Create user
+
+## Configuration Management
+
+The project uses a three-tier configuration system:
+1. `config.yml` - Application settings
+2. Environment-specific secret files - Sensitive data
+3. `.env` - Runtime overrides
+
+## Testing
+
+- Unit tests with pytest
+- Coverage reporting
+- Postman collection for API testing
+- Pre-commit hooks for code quality
+
+## Docker Support
+
+- Development: Volume mounting for live changes
+- Production: Optimized build with security best practices
+- Docker Compose for easy local development
+
