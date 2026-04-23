@@ -1,72 +1,94 @@
-# Cursor Instructions
+# Cursor Instructions — python-flask-template
 
-This is a Python Flask API template repository with comprehensive development setup.
+This is the canonical Python service template for the `pci-tamper-protect` organization.
+See `docs/SDLC.md` for the full SDLC reference. Key points are summarized below.
 
-## Project Structure
+## Repository Topology
 
-- `app/` - Flask application code
-- `tests/` - Test files
-- `postman/` - API testing collections
-- `secrets/` - Secrets directory (not committed)
-- `config.yml` - Application configuration
-- `secrets.*.yml` - Environment-specific secrets (not committed)
+Shared work belongs in upstream repos — never duplicate across service repos:
+- `pcioasis-ops/gcp/` and `pcioasis-ops/github/` — infra and ops scripts
+- `pcioasis-ops/secrets/` — dotenvx support scripts and key rotation tooling
+- `ptp-shared-lib` — shared Python: data models (Pydantic), HTTP clients, logging utils
+- Individual repos import from shared libs; they wrap, not duplicate
 
-## Development Commands
+## Directory Structure
 
-```bash
-# Setup
-./setup.sh
-
-# Development
-make dev                    # Start with Docker Compose
-python run.py              # Start directly
-
-# Testing
-make test                   # Run tests
-pytest --cov=app          # Run with coverage
-
-# Code Quality
-make format                # Format code
-make lint                  # Run linting
-make pre-commit-install    # Install pre-commit hooks
-
-# Docker
-make docker-build          # Build production image
-make docker-build-dev      # Build development image
+```
+app/               Flask application (default)
+app_fastapi/       FastAPI alternative scaffold
+agents/            Agentic workflow scripts
+deploy/cloudrun/   Cloud Run service definitions and deploy scripts
+docs/              Documentation including SDLC.md
+tests/             pytest suite
+.env.dev/.stg/.prd Encrypted dotenvx files (committed to git)
+.env.keys          dotenvx private keys (NEVER commit — in .gitignore)
+CLAUDE.md          Claude Code project context
 ```
 
-## Environment Files
+## Framework Options
 
-- `config.yml` - Non-sensitive configuration (tracked)
-- `secrets.dev.yml` - Development secrets (not tracked)
-- `secrets.stg.yml` - Staging secrets (not tracked)
-- `secrets.prd.yml` - Production secrets (not tracked)
-- `.env` - Runtime environment variables (not tracked)
+- **Flask** (default, this template): use for standard REST APIs
+- **FastAPI** (`app_fastapi/`): use for async, high-throughput, or typed APIs; reference: `ptp-crawl`
 
-## API Endpoints
+## Environment & Secrets
 
-- `GET /api/health` - Health check
-- `GET /api/hello` - Hello world
-- `GET /api/users` - Get users
-- `POST /api/users` - Create user
+```bash
+# dotenvx encrypted env files are committed to git
+dotenvx encrypt -f .env.dev
+dotenvx run -- python run.py  # decrypt at runtime
 
-## Configuration Management
+# Private keys
+# - local: .env.keys (gitignored)
+# - CI/CD: DOTENV_PRIVATE_KEY_DEV/STG/PRD in GitHub Actions secrets
+# - Cloud Run: dotenv-private-key-<env> in GCP Secret Manager
+```
 
-The project uses a three-tier configuration system:
-1. `config.yml` - Application settings
-2. Environment-specific secret files - Sensitive data
-3. `.env` - Runtime overrides
+Environments: `dev` / `stg` / `prd` (never `development`, `staging`, `production`)
 
-## Testing
+## Deployment
 
-- Unit tests with pytest
-- Coverage reporting
-- Postman collection for API testing
-- Pre-commit hooks for code quality
+```bash
+./deploy/cloudrun/deploy.sh stg    # build + push + deploy to staging
+./deploy/cloudrun/deploy.sh prd    # requires typed confirmation
+```
 
-## Docker Support
+Primary: GCP Cloud Run. Public: Cloud Run behind Cloudflare.
+Container registry: `us-central1-docker.pkg.dev/pcioasis-operations/containers`
 
-- Development: Volume mounting for live changes
-- Production: Optimized build with security best practices
-- Docker Compose for easy local development
+## Naming Conventions
 
+- Service name: `<service>-[<grouping>]-[<type>]-<env>`
+  - e.g., `profile-accounts-api-stg`, `payments-data-dev`
+- Types: `api` / `svc` / `data`
+
+## API Design
+
+- All routes under `/api` prefix
+- Health: `GET /api/health` (liveness), `GET /api/ready` (readiness)
+- Proper HTTP status codes; structured JSON error responses
+- Validate all external input at boundaries (Pydantic or marshmallow)
+
+## Agentic Flows
+
+- Claude (local / high-level): complex reasoning, orchestration
+- Azure AI Foundry: parallelizable lower-level tasks (reference: `ptp-crawl`)
+- Scripts in `agents/`; SDLC review agent: `agents/sdlc_review.py`
+
+## Real-time Patterns
+
+- **Pub/Sub**: service-to-service events, async processing
+- **Firestore**: document state synced across cold starts or to clients
+
+## Git & CI
+
+- `main` is branch-protected; requires CI pass + 1 review
+- Pre-commit: `black`, `isort`, `flake8`, `mypy`, `pytest`
+- GitHub Actions: `ci.yml` (lint+test on PR), `deploy.yml` (build+deploy on merge to main)
+- GCP auth in CI: Workload Identity Federation only (no service account key files)
+
+## Security
+
+- Never commit plaintext secrets; always encrypt with dotenvx or use GCP Secret Manager
+- `CORS_ORIGINS=*` is forbidden in `stg` and `prd`
+- Non-root container user (`appuser`)
+- Run `pip audit` or `safety check` in CI

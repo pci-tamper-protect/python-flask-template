@@ -22,7 +22,6 @@ wheels/
 MANIFEST
 
 # Virtual environments
-.env
 .venv
 env/
 venv/
@@ -57,18 +56,20 @@ htmlcov/
 *.log
 logs/
 
-# Secrets and sensitive files (dotenvx)
+# Secrets and sensitive files
+# dotenvx: .env.dev / .env.stg / .env.prd are encrypted and committed to git
+# Only the private keys file and local plaintext overrides are ignored
 .env
-.env.*
+.env.keys
 !.env.example
+!.env.dev
+!.env.stg
+!.env.prd
 *.key
 *.pem
 *.p12
 *.pfx
-
-# Note: .env.example is tracked as a template
-# Environment-specific files (.env.*) are ignored by dotenvx convention
-# Symlinks (Dockerfile, docker-compose.yml, .env) are tracked
+secrets.*.yml
 
 # Temporary files
 *.tmp

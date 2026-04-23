@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, stg]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv pip install --system -r requirements-dev.txt
+
+      - name: Lint
+        run: |
+          flake8 app/ tests/
+          mypy app/ --ignore-missing-imports
+
+      - name: Format check
+        run: |
+          black --check app/ tests/
+          isort --check-only app/ tests/
+
+      - name: Test with coverage
+        env:
+          FLASK_ENV: dev
+          SECRET_KEY: ci-test-secret
+          PORT: "5000"
+        run: pytest tests/ --cov=app --cov-report=term-missing --cov-fail-under=80
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: htmlcov/

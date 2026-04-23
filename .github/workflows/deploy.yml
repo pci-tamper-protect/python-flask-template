@@ -1,0 +1,100 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [stg, prd]
+        default: stg
+      image_tag:
+        description: Image tag to promote (leave blank to build from HEAD)
+        required: false
+
+env:
+  REGION: us-central1
+  REGISTRY: us-central1-docker.pkg.dev/pcioasis-operations/containers
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.image_tag || github.sha }}"
+          echo "tag=${TAG::8}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+
+      - name: Build and push
+        run: |
+          IMAGE="${{ env.REGISTRY }}/${{ vars.SERVICE_NAME }}:${{ steps.meta.outputs.tag }}"
+          docker build -f Dockerfile.prd -t "$IMAGE" .
+          docker push "$IMAGE"
+
+  deploy-stg:
+    needs: build
+    if: github.event_name == 'push' || github.event.inputs.environment == 'stg'
+    runs-on: ubuntu-latest
+    environment: stg
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Deploy to Cloud Run (stg)
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.SERVICE_NAME }}-stg
+          image: ${{ env.REGISTRY }}/${{ vars.SERVICE_NAME }}:${{ needs.build.outputs.image_tag }}
+          region: ${{ env.REGION }}
+          env_vars: |
+            FLASK_ENV=stg
+            PORT=8080
+          secrets: |
+            DOTENV_PRIVATE_KEY=dotenv-private-key-stg:latest
+
+  deploy-prd:
+    needs: [build, deploy-stg]
+    if: github.event.inputs.environment == 'prd'
+    runs-on: ubuntu-latest
+    environment: prd  # Requires manual approval in GitHub Environments settings
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Deploy to Cloud Run (prd)
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.SERVICE_NAME }}-prd
+          image: ${{ env.REGISTRY }}/${{ vars.SERVICE_NAME }}:${{ needs.build.outputs.image_tag }}
+          region: ${{ env.REGION }}
+          env_vars: |
+            FLASK_ENV=prd
+            PORT=8080
+          secrets: |
+            DOTENV_PRIVATE_KEY=dotenv-private-key-prd:latest
