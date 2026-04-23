@@ -46,8 +46,7 @@ show_usage() {
     echo "This script will update the following symlinks:"
     echo "  Dockerfile -> Dockerfile.<env>"
     echo "  docker-compose.yml -> docker-compose.<env>.yml"
-    echo "  .env -> env.<env>"
-    echo "  secrets.yml -> secrets.<env>.yml"
+    echo "  .env -> .env.<env>"
 }
 
 # Function to check if file exists
@@ -87,8 +86,7 @@ switch_environment() {
     local files_to_check=(
         "Dockerfile.$env"
         "docker-compose.$env.yml"
-        "env.$env"
-        "secrets.$env.yml"
+        ".env.$env"
     )
     
     for file in "${files_to_check[@]}"; do
@@ -102,18 +100,16 @@ switch_environment() {
     # Create symlinks
     create_symlink "Dockerfile.$env" "Dockerfile"
     create_symlink "docker-compose.$env.yml" "docker-compose.yml"
-    create_symlink "env.$env" ".env"
-    create_symlink "secrets.$env.yml" "secrets.yml"
-    
+    create_symlink ".env.$env" ".env"
+
     print_success "Successfully switched to $env environment!"
     echo ""
     print_status "Current symlinks:"
-    ls -la Dockerfile docker-compose.yml .env secrets.yml 2>/dev/null || true
+    ls -la Dockerfile docker-compose.yml .env 2>/dev/null || true
     echo ""
     print_status "Next steps:"
     echo "  1. Review and customize .env file: cat .env"
-    echo "  2. Review and customize secrets.yml: cat secrets.yml"
-    echo "  3. Start the application:"
+    echo "  2. Start the application:"
     echo "     - Direct: python run.py"
     echo "     - Docker: docker-compose up --build"
 }
@@ -123,7 +119,7 @@ show_current_environment() {
     print_status "Current environment configuration:"
     echo ""
     
-    local files=("Dockerfile" "docker-compose.yml" ".env" "secrets.yml")
+    local files=("Dockerfile" "docker-compose.yml" ".env")
     for file in "${files[@]}"; do
         if [ -L "$file" ]; then
             local target=$(readlink "$file")

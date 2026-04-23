@@ -57,22 +57,18 @@ htmlcov/
 *.log
 logs/
 
-# Secrets and sensitive files
-secrets/
-*.env
-.env.local
-.env.production
-secrets.yml
-secrets.*.yml
-env.*
+# Secrets and sensitive files (dotenvx)
+.env
+.env.*
+!.env.example
 *.key
 *.pem
 *.p12
 *.pfx
 
-# Note: config.yml is tracked as it contains non-sensitive configuration
-# Environment-specific files (env.*, secrets.*.yml) are ignored
-# Symlinks (Dockerfile, docker-compose.yml, .env, secrets.yml) are tracked
+# Note: .env.example is tracked as a template
+# Environment-specific files (.env.*) are ignored by dotenvx convention
+# Symlinks (Dockerfile, docker-compose.yml, .env) are tracked
 
 # Temporary files
 *.tmp

@@ -1,6 +1,6 @@
 # Python Flask API Template
 
-A comprehensive Python Flask API template with testing, linting, Docker support, secrets management, and golden base image integration.
+A comprehensive Python Flask API template with testing, linting, Docker support, and golden base image integration.
 
 ## Features
 
@@ -9,7 +9,6 @@ A comprehensive Python Flask API template with testing, linting, Docker support,
 - 🔍 **Code Quality** with Black, isort, flake8, and mypy
 - 🐳 **Docker** support for development and production
 - 📦 **Docker Compose** for easy local development
-- 🔐 **Secrets Management** with setup script and templates
 - 📋 **Postman Collection** for API testing
 - ⚡ **Pre-commit hooks** for code quality
 - 📝 **Makefile** for common development tasks
@@ -91,16 +90,16 @@ python-template-repo/
 ├── postman/               # Postman collections
 │   ├── Python_Flask_API_Template.postman_collection.json
 │   └── Python_Flask_API_Environment.postman_environment.json
-├── secrets/                # Secrets directory
 ├── Dockerfile.*           # Environment-specific Dockerfiles
 ├── docker-compose.*.yml    # Environment-specific compose files
-├── env.*                  # Environment-specific env files
-├── secrets.*.yml          # Environment-specific secrets
+├── .env.example           # dotenvx env template
+├── .env.dev               # Development env (dotenvx)
+├── .env.stg               # Staging env (dotenvx)
+├── .env.prd               # Production env (dotenvx)
 ├── requirements.txt       # Production dependencies
 ├── requirements-dev.txt   # Development dependencies
 ├── setup.sh              # Setup script
 ├── switch_env.sh         # Environment switching utility
-├── config.yml            # Application configuration
 ├── Makefile              # Development tasks
 └── README.md             # This file
 ```
@@ -113,9 +112,9 @@ The template uses a symlink-based environment switching system for easy manageme
 
 Each environment has its own set of configuration files:
 
-- **Development (`dev`)**: `Dockerfile.dev`, `docker-compose.dev.yml`, `env.dev`, `secrets.dev.yml`
-- **Staging (`stg`)**: `Dockerfile.stg`, `docker-compose.stg.yml`, `env.stg`, `secrets.stg.yml`
-- **Production (`prd`)**: `Dockerfile.prd`, `docker-compose.prd.yml`, `env.prd`, `secrets.prd.yml`
+- **Development (`dev`)**: `Dockerfile.dev`, `docker-compose.dev.yml`, `.env.dev`
+- **Staging (`stg`)**: `Dockerfile.stg`, `docker-compose.stg.yml`, `.env.stg`
+- **Production (`prd`)**: `Dockerfile.prd`, `docker-compose.prd.yml`, `.env.prd`
 
 ### Switching Environments
 
@@ -138,8 +137,7 @@ Use the `switch_env.sh` utility to switch between environments:
 This updates the following symlinks:
 - `Dockerfile` → `Dockerfile.<env>`
 - `docker-compose.yml` → `docker-compose.<env>.yml`
-- `.env` → `env.<env>`
-- `secrets.yml` → `secrets.<env>.yml`
+- `.env` → `.env.<env>`
 
 ### Package Management with uv
 
@@ -293,112 +291,45 @@ docker run -p 5000:5000 --env-file .env python-flask-api
 
 ## Configuration Management
 
-The template uses a three-tier configuration system:
+All configuration and secrets are managed via [dotenvx](https://dotenvx.com/) using per-environment `.env` files.
 
-### 1. Application Configuration (`config.yml`)
+### Environment Files
 
-Non-sensitive application settings:
-
-```yaml
-app:
-  name: "Python Flask API Template"
-  version: "1.0.0"
-  debug: false
-
-server:
-  host: "0.0.0.0"
-  port: 5000
-  workers: 4
-
-api:
-  title: "Python Flask API Template"
-  cors_origins: ["*"]
-  rate_limit: "1000 per hour"
-
-logging:
-  level: "INFO"
-  file: "logs/app.log"
-
-environments:
-  dev:
-    app:
-      debug: true
-  stg:
-    app:
-      debug: false
-  prd:
-    app:
-      debug: false
-```
-
-### 2. Secrets Management (Environment-specific files)
-
-Sensitive data organized by environment:
-
-- `secrets.dev.yml` - Development secrets
-- `secrets.stg.yml` - Staging secrets  
-- `secrets.prd.yml` - Production secrets
-
-```yaml
-# These secrets already exist in secrets manager 
-# We need to grant access to our new role, eg role bindings
-existing:
-  - secret_name: database_password
-    secret_fqdn: "fully qualified path to secret. In google, the https:// secret path. In github, the org, repo, env. etc.
-    secret_read_cmd: "complete command to read the secret"
-    secret_hash: "existing_hash_here"
-
-# These need to be copied into secrets manager
-new_references:
-  - secret_name: jwt_secret
-    secret_fqdn:
-    secret_read_cmd: "complete command to read the secret"
-    secret_hash: "new_jwt_secret_here"
-
-# These secrets are generated and added to secrets manager
-new_secrets:
-  - secret_name: redis_password
-    secret_fqdn:
-    secret_read_cmd: "complete command to read the secret"
-    secret_hash: "new_redis_password_here"
-```
-
-Generate the required secrets and store their values in the appropriate store.
-Most often, this is Google Secrets Manager and clients will be given permission to the secret.
-In some cases, a secret might need to be shared amongst other environments so put it in secret manager. 
-If a secret only lives in one external saas entity and does not need to be known externally then don't store in google secrets manager.  
-Just keep a record of last update
-
-### 3. Environment Variables (`.env`)
-
-Runtime configuration and overrides:
+| File | Purpose |
+|------|---------|
+| `.env.example` | Template — committed to version control |
+| `.env.dev` | Development config and secrets |
+| `.env.stg` | Staging config and secrets |
+| `.env.prd` | Production config and secrets |
 
 ```bash
-FLASK_ENV=development
+# Example .env.dev
+FLASK_ENV=dev
 FLASK_DEBUG=True
-SECRET_KEY=your-secret-key-here
+SECRET_KEY=dev-secret-key-change-me
 PORT=5000
+CORS_ORIGINS=http://localhost:3000,http://localhost:8080
+LOG_LEVEL=DEBUG
 ```
+
+The active environment is symlinked to `.env` by `switch_env.sh`.
 
 ### Setup Script
 
 The `setup.sh` script helps you:
 
-1. Create `.env` file with generated secrets
-2. Set up secrets directory structure
-3. Create `secrets.yml` template
-4. Create environment-specific secret files (`secrets.dev.yml`, `secrets.stg.yml`, `secrets.prd.yml`)
-5. Validate `config.yml` configuration
-6. Set up virtual environment
-7. Install dependencies
-8. Run initial tests
+1. Create `.env` file with generated values
+2. Create environment-specific `.env.*` files from `.env.example`
+3. Set up virtual environment
+4. Install dependencies
+5. Run initial tests
 
-### Environment Variables
+### Customizing Environment Variables
 
-Copy `env.example` to `.env` and customize:
+Copy `.env.example` and customize per environment:
 
 ```bash
-cp env.example .env
+cp .env.example .env.dev
 ```
 
 ## Golden Base Images Integration

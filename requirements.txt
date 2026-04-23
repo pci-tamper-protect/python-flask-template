@@ -1,8 +1,7 @@
 # Core Flask dependencies
 Flask==2.3.3
 Flask-CORS==4.0.0
-python-dotenv==1.0.0
-PyYAML==6.0.1
+python-dotenvx
 
 # Database (uncomment as needed)
 # SQLAlchemy==2.0.21
@@ -37,3 +36,13 @@ requests==2.31.0
 
 # Production server
 gunicorn==21.2.0
+
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-instrumentation-flask
+opentelemetry-exporter-gcp-trace
+opentelemetry-exporter-gcp-monitoring
+opentelemetry-instrumentation-requests
+opentelemetry-instrumentation-urllib3
+--extra-index-url https://us-central1-python.pkg.dev/pcioasis-operations/ptp-shared-lib/simple/
++ptp-shared-lib==0.2.0
