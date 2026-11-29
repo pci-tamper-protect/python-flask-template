@@ -1,77 +1,106 @@
-"""Choose how to run a PR review, from what past reviews in this repo showed.
+"""When to spend Claude tokens on a PR review.
 
-Strategies:
-  azure_then_claude  Azure (on credits) reads the whole diff first and lists
-                     candidate findings; Claude reviews with those candidates
-                     and confirms or rejects each one.
-  claude_only        Claude reviews the diff alone.
-  azure_only         No Anthropic key: Azure's pass is the review.
-  skip               No model credentials.
+Azure OpenAI runs on free credits, so it reviews every PR first. Claude is
+paid, and runs only when the Azure pass suggests the PR is worth it:
 
-Every review comment carries its run's metrics (see metrics_marker). The next
-run reads the recent ones and asks two questions:
-  1. Is the Azure pass earning its place? Claude's verdicts grade it on every
-     run: precision = confirmed / (confirmed + rejected), recall = confirmed /
-     (confirmed + findings Claude added itself).
-  2. Do people rate one strategy's reviews better? (thumbs up/down on the
-     review comment)
-Each strategy is judged on its own last STRATEGY_WINDOW runs, so one that now
-only runs when explored still has enough samples and the choice stays put.
-A fixed share of runs takes the other strategy so both keep getting measured.
-A diff too big for Claude's budget always goes through Azure first, in digest
-mode: Claude sees Azure's digest and the flagged files instead of everything.
-This module makes no API calls so it can be tested on its own.
+  value score   sum over Azure's candidate findings of a severity weight
+                (CRITICAL 1.0, WARN 0.35, INFO 0.05), times 1.5 when the file
+                is security-sensitive (auth, secrets, workflows, deploy,
+                payments, dependencies, ...)
+  escalate      when the score reaches REVIEW_ESCALATE_THRESHOLD (default 1.0:
+                one CRITICAL, or about three WARNs)
+  explore       REVIEW_EXPLORE_PERCENT (default 10) of the PRs below the
+                threshold escalate anyway. Comparing what Claude finds on those
+                with what it finds above the threshold is how pcioasis-ops
+                agents/review_usage.py tunes the threshold.
+
+Claude reviews on its own only when Azure is unavailable. Spend caps are
+enforced outside this code: workspace rate limits and spend limits on the
+Anthropic side; when Claude is refused for a limit, the Azure review is posted.
+
+Every review comment carries its run's metrics in a hidden marker (see
+metrics_marker), which the usage report reads. This module makes no API calls.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
-AZURE_THEN_CLAUDE = "azure_then_claude"
-CLAUDE_ONLY = "claude_only"
-AZURE_ONLY = "azure_only"
-SKIP = "skip"
+AZURE_ONLY = "azure_only"  # Azure review, Claude not called
+AZURE_THEN_CLAUDE = "azure_then_claude"  # escalated: Claude grades Azure's pass
+CLAUDE_ONLY = "claude_only"  # Azure unavailable
+SKIP = "skip"  # no model credentials
 
-STRATEGY_WINDOW = 10  # each strategy is judged on its own last N runs, so a
-# strategy that now runs only when explored keeps a full sample
-MIN_SAMPLES = 5  # runs of a strategy before its stats count
-MIN_RATED = 3  # rated runs per strategy before reactions count
-USEFUL_RECALL = 0.25  # Azure finds at least this share of what Claude keeps...
-USEFUL_PRECISION = 0.5  # ...or at least half its candidates hold up
-RATING_MARGIN = 0.5  # mean (up - down) difference that counts as a preference
-EXPLORE_PERCENT = 15  # share of runs that try the other strategy
+SEVERITY_WEIGHT = {"CRITICAL": 1.0, "WARN": 0.35, "INFO": 0.05}
+SENSITIVE_WEIGHT = 1.5
+SENSITIVE_PATH = re.compile(
+    r"auth|secret|token|passw|crypt|cert|key|iam|permission|polic|session|cookie|"
+    r"cors|csp|payment|stripe|billing|sql|migration|\.github/workflows/|deploy|"
+    r"dockerfile|requirements.*\.txt|package(-lock)?\.json|pyproject\.toml|\.tf$",
+    re.IGNORECASE,
+)
+DEFAULT_THRESHOLD = 1.0
+DEFAULT_EXPLORE_PERCENT = 10
+
+# What Claude adds over Azure alone, for measuring whether it was worth it:
+# each new CRITICAL is worth 3, each new WARN 1, each Azure false positive it
+# removes 0.2. A run at or above HIGH_VALUE counts as a high-value escalation.
+VALUE_NEW_CRITICAL = 3.0
+VALUE_NEW_WARN = 1.0
+VALUE_REJECTED = 0.2
+HIGH_VALUE = 2.0
 
 _MARKER_RE = re.compile(r"<!-- sdlc-review-metrics (\{.*?\}) -->", re.DOTALL)
 
 
 @dataclass
 class RunMetrics:
-    """What one review run did and how its first pass held up."""
+    """What one review run did, what it cost and what Claude added."""
 
     strategy: str
     diff_tokens: int = 0
     digest_mode: bool = False
     candidates: int = 0  # Azure candidate findings
-    confirmed: int = 0  # candidates Claude kept
-    rejected: int = 0  # candidates Claude rejected
-    claude_new: int = 0  # findings Claude added that Azure missed
+    azure_score: float = 0.0
+    threshold: float = DEFAULT_THRESHOLD
+    explore_percent: float = DEFAULT_EXPLORE_PERCENT
+    escalated: bool = False
+    explored: bool = False  # escalated below the threshold, to measure
+    confirmed: int = 0  # Azure candidates Claude kept
+    rejected: int = 0  # Azure candidates Claude rejected
+    claude_new: int = 0  # findings Claude added
+    new_critical: int = 0
+    new_warn: int = 0
     cost_usd: float = 0.0
+    claude_error: str = ""  # e.g. RateLimitError when a workspace cap blocked it
+    prior_runs: int = 0  # earlier runs on this PR that this comment replaced
+    prior_cost_usd: float = 0.0  # their Claude cost, so spend survives edits
     seconds: float = 0.0
     models: dict[str, str] = field(default_factory=dict)
     reactions_up: int = 0  # filled in when read back from GitHub
     reactions_down: int = 0
 
     @property
-    def rated(self) -> bool:
-        return self.reactions_up + self.reactions_down > 0
+    def claude_value(self) -> float:
+        return (
+            VALUE_NEW_CRITICAL * self.new_critical
+            + VALUE_NEW_WARN * self.new_warn
+            + VALUE_REJECTED * self.rejected
+        )
 
     @property
     def rating(self) -> int:
+        """Net 👍 minus 👎 people left on the review."""
         return self.reactions_up - self.reactions_down
+
+    @property
+    def high_value(self) -> bool:
+        return self.escalated and self.claude_value >= HIGH_VALUE
 
 
 def metrics_marker(metrics: RunMetrics) -> str:
@@ -86,7 +115,7 @@ def parse_metrics(
     body: str, reactions: dict[str, Any] | None = None
 ) -> RunMetrics | None:
     """RunMetrics from a review comment body, or None if it has none."""
-    # The real marker is the last one: render() puts it after all other text.
+    # The real marker is the last one: the review puts it after all other text.
     matches = _MARKER_RE.findall(body or "")
     if not matches:
         return None
@@ -102,28 +131,37 @@ def parse_metrics(
     return metrics
 
 
-@dataclass
-class Stats:
-    runs: int
-    precision: float | None
-    recall: float | None
-    rated: int
-    mean_rating: float | None
+def value_score(candidates: list[dict[str, Any]]) -> float:
+    """How much an Azure pass suggests a closer (paid) look is worth it."""
+    score = 0.0
+    for candidate in candidates:
+        weight = SEVERITY_WEIGHT.get(str(candidate.get("severity", "")).upper(), 0.05)
+        if SENSITIVE_PATH.search(str(candidate.get("file", ""))):
+            weight *= SENSITIVE_WEIGHT
+        score += weight
+    return round(score, 3)
 
 
-def strategy_stats(history: Iterable[RunMetrics], strategy: str) -> Stats:
-    runs = [m for m in history if m.strategy == strategy][:STRATEGY_WINDOW]
-    confirmed = sum(m.confirmed for m in runs)
-    rejected = sum(m.rejected for m in runs)
-    new = sum(m.claude_new for m in runs)
-    rated = [m for m in runs if m.rated]
-    return Stats(
-        runs=len(runs),
-        precision=confirmed / (confirmed + rejected) if confirmed + rejected else None,
-        recall=confirmed / (confirmed + new) if confirmed + new else None,
-        rated=len(rated),
-        mean_rating=sum(m.rating for m in rated) / len(rated) if rated else None,
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+def escalation_settings() -> tuple[float, float]:
+    """(threshold, explore percent) from REVIEW_ESCALATE_THRESHOLD and
+    REVIEW_EXPLORE_PERCENT, which the usage report tunes."""
+    return (
+        _env_float("REVIEW_ESCALATE_THRESHOLD", DEFAULT_THRESHOLD),
+        _env_float("REVIEW_EXPLORE_PERCENT", DEFAULT_EXPLORE_PERCENT),
     )
+
+
+def explore(seed: str, percent: float) -> bool:
+    """Repeatable coin flip: the same commit gets the same answer."""
+    digest = hashlib.sha256(seed.encode()).digest()
+    return int.from_bytes(digest[:2], "big") % 10_000 < percent * 100
 
 
 @dataclass
@@ -131,79 +169,53 @@ class Decision:
     strategy: str
     reason: str
     digest_mode: bool = False
+    explored: bool = False
 
 
-def _explore(seed: str) -> bool:
-    digest = hashlib.sha256(seed.encode()).digest()
-    return int.from_bytes(digest[:2], "big") % 100 < EXPLORE_PERCENT
+def initial_strategy(
+    *, have_azure: bool, have_claude: bool, diff_tokens: int, claude_budget_tokens: int
+) -> Decision:
+    """Before any model runs: Azure first whenever it is available."""
+    if have_azure:
+        return Decision(AZURE_ONLY, "Azure first pass")
+    if have_claude:
+        reason = "Azure unavailable: Claude only"
+        if diff_tokens > claude_budget_tokens:
+            reason += f" (diff ~{diff_tokens} tokens is over budget; review is partial)"
+        return Decision(CLAUDE_ONLY, reason)
+    return Decision(SKIP, "no model credentials configured")
 
 
-def _pct(value: float | None) -> str:
-    return "n/a" if value is None else f"{value:.0%}"
-
-
-def choose_strategy(
-    history: list[RunMetrics],
+def escalation(
+    score: float,
     *,
-    have_azure: bool,
     have_claude: bool,
+    threshold: float,
+    explore_percent: float,
+    seed: str,
     diff_tokens: int,
     claude_budget_tokens: int,
-    seed: str,
 ) -> Decision:
-    """Pick the strategy for this run. seed (repo, PR, head SHA) makes the
-    exploration choice repeatable for the same commit."""
-    if not have_azure and not have_claude:
-        return Decision(SKIP, "no model credentials configured")
+    """After the Azure pass: call Claude only when the pass looks high-value,
+    or for the exploration share."""
+    digest = diff_tokens > claude_budget_tokens
     if not have_claude:
-        return Decision(AZURE_ONLY, "no Anthropic key: Azure's pass is the review")
-    too_big = diff_tokens > claude_budget_tokens
-    if not have_azure:
-        reason = "no Azure key: Claude only"
-        if too_big:
-            reason += (
-                f" (diff ~{diff_tokens} tokens is over the budget; review is partial)"
-            )
-        return Decision(CLAUDE_ONLY, reason)
-    if too_big:
+        return Decision(AZURE_ONLY, f"value score {score:.2f}; no Claude credentials")
+    if score >= threshold:
         return Decision(
             AZURE_THEN_CLAUDE,
-            f"diff ~{diff_tokens} tokens is over Claude's {claude_budget_tokens}-token "
-            "budget: Azure digests it first",
-            digest_mode=True,
+            f"value score {score:.2f} >= threshold {threshold:.2f}",
+            digest_mode=digest,
         )
-
-    first = strategy_stats(history, AZURE_THEN_CLAUDE)
-    solo = strategy_stats(history, CLAUDE_ONLY)
-
-    preferred, why = AZURE_THEN_CLAUDE, "default: Azure first pass, Claude review"
-    if first.runs >= MIN_SAMPLES:
-        useful = (first.recall or 0) >= USEFUL_RECALL or (
-            first.precision or 0
-        ) >= USEFUL_PRECISION
-        why = (
-            f"Azure pass over {first.runs} runs: precision {_pct(first.precision)}, "
-            f"recall {_pct(first.recall)}"
+    if explore(seed, explore_percent):
+        return Decision(
+            AZURE_THEN_CLAUDE,
+            f"value score {score:.2f} < threshold {threshold:.2f}; escalated anyway "
+            f"({explore_percent:g}% exploration, to measure what the threshold misses)",
+            digest_mode=digest,
+            explored=True,
         )
-        if not useful:
-            preferred, why = CLAUDE_ONLY, why + ", not earning its place"
-    if (
-        first.rated >= MIN_RATED
-        and solo.rated >= MIN_RATED
-        and first.mean_rating is not None
-        and solo.mean_rating is not None
-        and abs(first.mean_rating - solo.mean_rating) >= RATING_MARGIN
-    ):
-        preferred = (
-            AZURE_THEN_CLAUDE if first.mean_rating > solo.mean_rating else CLAUDE_ONLY
-        )
-        why = (
-            f"people rate {preferred} higher "
-            f"({first.mean_rating:+.1f} vs {solo.mean_rating:+.1f} for "
-            f"{AZURE_THEN_CLAUDE} vs {CLAUDE_ONLY})"
-        )
-
-    if _explore(seed):
-        other = CLAUDE_ONLY if preferred == AZURE_THEN_CLAUDE else AZURE_THEN_CLAUDE
-        return Decision(other, f"exploring {other} to keep it measured (else: {why})")
-    return Decision(preferred, why)
+    return Decision(
+        AZURE_ONLY,
+        f"value score {score:.2f} < threshold {threshold:.2f}: Claude not needed",
+    )

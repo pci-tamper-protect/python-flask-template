@@ -17,28 +17,25 @@ against `pcioasis-ops/docs/SDLC.md` (or `docs/SDLC.md` here when that can't be
 read). It posts one PR comment, updated on each push. It only comments and
 never approves.
 
-Two models share the work:
+Azure OpenAI (`gpt-5.4-mini`, free credits) reviews every PR. Claude
+(`claude-opus-5-5`, paid) runs only when the Azure pass is worth a closer look:
 
-| Stage | Model | Job |
-|---|---|---|
-| First pass | Azure OpenAI (`gpt-5.4-mini`, on credits) | Reads the whole diff, in chunks if large, and lists candidate findings plus a per-file digest. Favours recall. |
-| Review | Claude (`claude-opus-5-5`) | Writes the review and marks each candidate confirmed or rejected. |
+- **Value score:** each Azure finding adds CRITICAL 1.0, WARN 0.35 or INFO
+  0.05, times 1.5 when its file is security-sensitive (auth, secrets,
+  workflows, deploy, payments, dependencies).
+- **Escalation:** at `REVIEW_ESCALATE_THRESHOLD` (default 1.0, roughly one
+  CRITICAL or three WARNs), Claude reviews the PR, confirms or rejects each
+  Azure finding, and adds what Azure missed.
+- **Exploration:** `REVIEW_EXPLORE_PERCENT` (default 10) of lower-scoring PRs
+  escalate anyway, so we can measure what the threshold misses.
+- **Caps:** spending stops at the Anthropic workspace limits. When Claude is
+  refused, the Azure review is posted.
 
-`review_strategy.py` picks one of `azure_then_claude`, `claude_only`,
-`azure_only` or `skip` for each run, and grades itself as it goes:
-
-- Every comment carries its run's metrics in a hidden marker: strategy, diff
-  size, candidates, how many Claude confirmed, rejected or added, cost and time.
-- The next run reads recent reviews in the repo, judging each strategy on its
-  own last 10 runs (only comments by `github-actions[bot]` count). If the Azure pass's
-  precision and recall show it isn't helping, the agent drops it. If people's
-  👍/👎 on the comments favour one strategy, the agent uses that one.
-- 15% of runs try the other strategy so both stay measured.
-- A diff over `CLAUDE_DIFF_BUDGET_TOKENS` (150K) always goes through Azure
-  first. Claude then gets the digest plus the flagged files, and the comment
-  lists any files reviewed from the digest only.
-- A missing key narrows the choice (`azure_only` or `claude_only`), and with
-  no keys at all the job skips.
+Every comment records its run's metrics: score, whether it escalated, what
+Claude added (new CRITICAL/WARN findings, Azure false positives removed),
+cost, and the running total for the PR. pcioasis-ops `agents/review_usage.py`
+reads them across the org to report spend against the $10/day, $20/week and
+$50/month budgets, and to recommend the threshold.
 
 Claude access in CI is keyless. The workflow exchanges the run's GitHub OIDC
 token through Workload Identity Federation, using a rule that matches only this

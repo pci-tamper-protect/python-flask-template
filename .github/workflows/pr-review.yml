@@ -27,8 +27,8 @@ jobs:
       - name: Install dependencies
         run: pip install anthropic==2.14.0 openai==3.60.0
 
-      # Azure (on credits) does the first pass and large diffs; Claude writes
-      # the review. Claude access is keyless: Workload Identity Federation
+      # Azure (free credits) reviews every PR; Claude (paid) only when the
+      # Azure pass scores as high-value. Claude access is keyless: Workload Identity Federation
       # exchanges this run's GitHub OIDC token (rule and variables from
       # pcioasis-ops anthropic/wif-pr-review.py). A missing credential narrows
       # the strategy; with none, the job skips. See agents/review_strategy.py.
@@ -40,6 +40,10 @@ jobs:
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           AZURE_REVIEW_DEPLOYMENT: ${{ vars.AZURE_REVIEW_DEPLOYMENT }}
+          # When to pay for Claude after the Azure pass; tuned by pcioasis-ops
+          # agents/review_usage.py (empty = defaults in review_strategy.py)
+          REVIEW_ESCALATE_THRESHOLD: ${{ vars.REVIEW_ESCALATE_THRESHOLD }}
+          REVIEW_EXPLORE_PERCENT: ${{ vars.REVIEW_EXPLORE_PERCENT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
