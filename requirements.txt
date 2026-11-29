@@ -45,4 +45,4 @@ opentelemetry-exporter-gcp-monitoring
 opentelemetry-instrumentation-requests
 opentelemetry-instrumentation-urllib3
 --extra-index-url https://us-central1-python.pkg.dev/pcioasis-operations/ptp-shared-lib/simple/
-+ptp-shared-lib==0.2.0
+ptp-shared-lib==0.4.1
