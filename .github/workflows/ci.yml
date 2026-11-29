@@ -33,7 +33,7 @@ jobs:
 
       - name: Private index credentials
         run: |
-          pip install --quiet google-auth
+          pip install --quiet "google-auth[requests]"
           token=$(python - <<'PY'
           import google.auth
           import google.auth.transport.requests
