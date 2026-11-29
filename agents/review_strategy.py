@@ -15,6 +15,8 @@ run reads the recent ones and asks two questions:
      (confirmed + findings Claude added itself).
   2. Do people rate one strategy's reviews better? (thumbs up/down on the
      review comment)
+Each strategy is judged on its own last STRATEGY_WINDOW runs, so one that now
+only runs when explored still has enough samples and the choice stays put.
 A fixed share of runs takes the other strategy so both keep getting measured.
 A diff too big for Claude's budget always goes through Azure first, in digest
 mode: Claude sees Azure's digest and the flagged files instead of everything.
@@ -34,7 +36,8 @@ CLAUDE_ONLY = "claude_only"
 AZURE_ONLY = "azure_only"
 SKIP = "skip"
 
-WINDOW = 30  # most recent runs considered
+STRATEGY_WINDOW = 10  # each strategy is judged on its own last N runs, so a
+# strategy that now runs only when explored keeps a full sample
 MIN_SAMPLES = 5  # runs of a strategy before its stats count
 MIN_RATED = 3  # rated runs per strategy before reactions count
 USEFUL_RECALL = 0.25  # Azure finds at least this share of what Claude keeps...
@@ -83,11 +86,12 @@ def parse_metrics(
     body: str, reactions: dict[str, Any] | None = None
 ) -> RunMetrics | None:
     """RunMetrics from a review comment body, or None if it has none."""
-    match = _MARKER_RE.search(body or "")
-    if not match:
+    # The real marker is the last one: render() puts it after all other text.
+    matches = _MARKER_RE.findall(body or "")
+    if not matches:
         return None
     try:
-        data = json.loads(match.group(1))
+        data = json.loads(matches[-1])
         known = {k: v for k, v in data.items() if k in RunMetrics.__dataclass_fields__}
         metrics = RunMetrics(**known)
     except (ValueError, TypeError):
@@ -108,7 +112,7 @@ class Stats:
 
 
 def strategy_stats(history: Iterable[RunMetrics], strategy: str) -> Stats:
-    runs = [m for m in history if m.strategy == strategy]
+    runs = [m for m in history if m.strategy == strategy][:STRATEGY_WINDOW]
     confirmed = sum(m.confirmed for m in runs)
     rejected = sum(m.rejected for m in runs)
     new = sum(m.claude_new for m in runs)
@@ -169,9 +173,8 @@ def choose_strategy(
             digest_mode=True,
         )
 
-    recent = history[:WINDOW]
-    first = strategy_stats(recent, AZURE_THEN_CLAUDE)
-    solo = strategy_stats(recent, CLAUDE_ONLY)
+    first = strategy_stats(history, AZURE_THEN_CLAUDE)
+    solo = strategy_stats(history, CLAUDE_ONLY)
 
     preferred, why = AZURE_THEN_CLAUDE, "default: Azure first pass, Claude review"
     if first.runs >= MIN_SAMPLES:

@@ -3,7 +3,8 @@
 Azure (AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_REVIEW_DEPLOYMENT or
 AZURE_OPENAI_DEPLOYMENT, default gpt-5.4-mini) runs on credits, so it gets the
 large-token work: it reads the whole diff, in chunks if needed, and lists
-candidate findings plus a per-file digest. Claude (ANTHROPIC_API_KEY,
+candidate findings plus a per-file digest. Claude (Workload Identity
+Federation in CI, an `ant auth login` profile locally, or ANTHROPIC_API_KEY;
 REVIEW_MODEL, default claude-opus-5-5) writes the review and grades every
 candidate.
 """
@@ -68,7 +69,25 @@ def have_azure() -> bool:
 
 
 def have_claude() -> bool:
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    """True when the Anthropic SDK has a credential to use: an API key or token,
+    Workload Identity Federation (CI), or an `ant auth login` profile (local)."""
+    env = os.environ.get
+    if (
+        env("ANTHROPIC_API_KEY")
+        or env("ANTHROPIC_AUTH_TOKEN")
+        or env("ANTHROPIC_PROFILE")
+    ):
+        return True
+    if (
+        env("ANTHROPIC_FEDERATION_RULE_ID")
+        and env("ANTHROPIC_ORGANIZATION_ID")
+        and (env("ANTHROPIC_IDENTITY_TOKEN_FILE") or env("ANTHROPIC_IDENTITY_TOKEN"))
+    ):
+        return True
+    config_dir = env("ANTHROPIC_CONFIG_DIR") or os.path.expanduser(
+        "~/.config/anthropic"
+    )
+    return os.path.exists(os.path.join(config_dir, "active_config"))
 
 
 # --------------------------------------------------------------------------
@@ -247,6 +266,16 @@ REVIEW_SCHEMA: dict[str, Any] = {
 }
 
 
+def claude_price(model: str) -> tuple[float, float]:
+    """(input, output) USD per million tokens. The API may answer with a
+    fallback or dated model ID, so match by prefix; unknown models are priced
+    at the Opus rate rather than shown as free."""
+    for name, price in sorted(CLAUDE_PRICES.items(), key=lambda kv: -len(kv[0])):
+        if model.startswith(name):
+            return price
+    return CLAUDE_PRICES[DEFAULT_CLAUDE_MODEL]
+
+
 class ReviewRefused(RuntimeError):
     pass
 
@@ -261,7 +290,7 @@ class ClaudeReview:
 
     @property
     def cost_usd(self) -> float:
-        price_in, price_out = CLAUDE_PRICES.get(self.model, (0.0, 0.0))
+        price_in, price_out = claude_price(self.model)
         return (self.tokens_in * price_in + self.tokens_out * price_out) / 1_000_000
 
 
@@ -293,7 +322,11 @@ def claude_review(prompt: str) -> ClaudeReview:
         )
     if message.stop_reason == "max_tokens":
         raise RuntimeError("Claude's review hit max_tokens before finishing")
-    text = next(block.text for block in message.content if block.type == "text")
+    text = next((b.text for b in message.content if b.type == "text"), None)
+    if text is None:
+        raise RuntimeError(
+            f"Claude returned no text (stop_reason {message.stop_reason})"
+        )
     return ClaudeReview(
         model=message.model,
         result=json.loads(text),

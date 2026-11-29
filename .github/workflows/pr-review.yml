@@ -7,6 +7,7 @@ on:
 permissions:
   contents: read
   pull-requests: write  # post and update the review comment
+  id-token: write       # GitHub OIDC token, exchanged for a Claude token
 
 concurrency:
   group: pr-review-${{ github.event.pull_request.number }}
@@ -27,11 +28,15 @@ jobs:
         run: pip install anthropic==2.14.0 openai==3.60.0
 
       # Azure (on credits) does the first pass and large diffs; Claude writes
-      # the review. A missing key narrows the strategy; with neither, the job
-      # skips. See agents/review_strategy.py.
+      # the review. Claude access is keyless: Workload Identity Federation
+      # exchanges this run's GitHub OIDC token (rule and variables from
+      # pcioasis-ops anthropic/wif-pr-review.py). A missing credential narrows
+      # the strategy; with none, the job skips. See agents/review_strategy.py.
       - name: Run SDLC PR review
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-oidc.jwt
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           AZURE_REVIEW_DEPLOYMENT: ${{ vars.AZURE_REVIEW_DEPLOYMENT }}
@@ -39,4 +44,23 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           SDLC_REF: main  # pin to a tag (e.g. v1.2.0) for stability
-        run: python agents/pr_review.py
+        run: |
+          # Empty variables would still occupy a credential slot.
+          for v in AZURE_OPENAI_ENDPOINT AZURE_OPENAI_API_KEY AZURE_REVIEW_DEPLOYMENT; do
+            [ -n "${!v}" ] || unset "$v"
+          done
+          fetch_oidc() {
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" \
+              | jq -er .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE.new" \
+              && mv "$ANTHROPIC_IDENTITY_TOKEN_FILE.new" "$ANTHROPIC_IDENTITY_TOKEN_FILE"
+          }
+          if [ -n "$ANTHROPIC_FEDERATION_RULE_ID" ] && fetch_oidc; then
+            # GitHub tokens last ~5 minutes and are single-use, and the SDK
+            # rereads this file on every refresh: keep a fresh one in place.
+            (while sleep 120; do fetch_oidc || true; done) &
+          else
+            echo "No Claude federation for this run; reviewing without Claude."
+            unset ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_IDENTITY_TOKEN_FILE
+          fi
+          python agents/pr_review.py

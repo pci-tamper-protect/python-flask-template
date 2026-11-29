@@ -16,8 +16,11 @@ Usage:
     python agents/pr_review.py --pr 42 [--dry-run]
     # .github/workflows/pr-review.yml sets PR_NUMBER and GITHUB_REPOSITORY
 
-Env vars (any missing model key just narrows the strategy; none skips):
-    ANTHROPIC_API_KEY, REVIEW_MODEL (default claude-opus-5-5)
+Env vars (any missing model credential just narrows the strategy; none skips):
+    Claude: Workload Identity Federation in CI (ANTHROPIC_FEDERATION_RULE_ID,
+      ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_IDENTITY_TOKEN_FILE), an
+      `ant auth login` profile locally, or ANTHROPIC_API_KEY;
+      REVIEW_MODEL (default claude-opus-5-5)
     AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY,
       AZURE_REVIEW_DEPLOYMENT or AZURE_OPENAI_DEPLOYMENT (default gpt-5.4-mini)
     GITHUB_TOKEN (pull-requests: write), GITHUB_REPOSITORY, PR_NUMBER
@@ -35,7 +38,7 @@ import os
 import sys
 import time
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +51,10 @@ SDLC_PATH = "docs/SDLC.md"
 GITHUB_API = "https://api.github.com"
 PR_MARKER = "<!-- sdlc-review pr={pr} -->"
 DEFAULT_CLAUDE_BUDGET = 150_000
+# Only the workflow's own comments count: anyone can write a comment that
+# contains the markers.
+BOT_LOGIN = "github-actions[bot]"
+HISTORY_PAGES = 5  # pages of 100 repo comments searched for past reviews
 
 
 # --------------------------------------------------------------------------
@@ -77,47 +84,111 @@ def gh_request(
         return content
 
 
-def fetch_sdlc_principles(ref: str) -> str:
-    """SDLC.md from pcioasis-ops at ref, else this repo's docs/SDLC.md."""
+def fetch_sdlc_principles(ref: str) -> tuple[str, str]:
+    """(SDLC.md text, where it came from): pcioasis-ops at ref if this token
+    can read it, else this repo's docs/SDLC.md."""
     try:
         result = gh_request(
             f"/repos/{PCIOASIS_OPS_REPO}/contents/{SDLC_PATH}?ref={ref}"
         )
         if isinstance(result, dict) and result.get("encoding") == "base64":
-            return base64.b64decode(result["content"]).decode()
-    except HTTPError as e:
+            text = base64.b64decode(result["content"]).decode()
+            return text, f"pcioasis-ops@{ref}"
+    except (HTTPError, URLError) as e:
         print(
             f"Could not read SDLC from pcioasis-ops ({e}); using the local copy",
             file=sys.stderr,
         )
     local = os.path.join(os.path.dirname(__file__), "..", "docs", "SDLC.md")
     with open(local) as f:
-        return f.read()
+        return f.read(), "local docs/SDLC.md"
 
 
-def review_history(
-    repo: str, pr_number: int
-) -> tuple[list[strategy.RunMetrics], int | None]:
-    """Metrics of recent reviews in this repo (newest first, other PRs only)
-    and the id of this PR's review comment, if any."""
-    comments = gh_request(
-        f"/repos/{repo}/issues/comments?sort=updated&direction=desc&per_page=100"
-    )
+def _from_bot(comment: dict) -> bool:
+    return (comment.get("user") or {}).get("login") == BOT_LOGIN
+
+
+def find_existing_review(repo: str, pr_number: int) -> tuple[int | None, bool]:
+    """This workflow's latest review comment on the PR, and whether anyone
+    has rated it (reacted 👍/👎)."""
     marker = PR_MARKER.format(pr=pr_number)
-    history, existing = [], None
-    for comment in comments if isinstance(comments, list) else []:
-        body = comment.get("body") or ""
-        if marker in body:
-            existing = existing or comment["id"]
-            continue
-        metrics = strategy.parse_metrics(body, comment.get("reactions"))
-        if metrics:
-            history.append(metrics)
-    return history, existing
+    latest: dict | None = None
+    page = 1
+    while True:
+        comments = gh_request(
+            f"/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}"
+        )
+        if not isinstance(comments, list) or not comments:
+            break
+        for comment in comments:
+            if _from_bot(comment) and marker in (comment.get("body") or ""):
+                latest = comment
+        page += 1
+    if latest is None:
+        return None, False
+    reactions = latest.get("reactions") or {}
+    rated = int(reactions.get("+1", 0)) + int(reactions.get("-1", 0)) > 0
+    return int(latest["id"]), rated
 
 
-def post_review(repo: str, pr_number: int, body: str, existing: int | None) -> None:
-    if existing:
+def review_history(repo: str, pr_number: int) -> list[strategy.RunMetrics]:
+    """Metrics of this workflow's recent reviews on other PRs, newest first."""
+    history = []
+    own_pr = f"/issues/{pr_number}"
+    for page in range(1, HISTORY_PAGES + 1):
+        comments = gh_request(
+            f"/repos/{repo}/issues/comments?sort=created&direction=desc"
+            f"&per_page=100&page={page}"
+        )
+        if not isinstance(comments, list) or not comments:
+            break
+        for comment in comments:
+            if not _from_bot(comment):
+                continue
+            if (comment.get("issue_url") or "").endswith(own_pr):
+                continue
+            metrics = strategy.parse_metrics(
+                comment.get("body") or "", comment.get("reactions")
+            )
+            if metrics:
+                history.append(metrics)
+    return history
+
+
+MAX_FILE_PAGES = 30  # the files API returns at most 3000 files
+
+
+def fetch_diff(repo: str, pr_number: int) -> str:
+    """The PR's unified diff. GitHub refuses the diff media type (406) for very
+    large PRs; rebuild it from the per-file patches then."""
+    try:
+        return str(
+            gh_request(
+                f"/repos/{repo}/pulls/{pr_number}", accept="application/vnd.github.diff"
+            )
+        )
+    except HTTPError as e:
+        if e.code != 406:
+            raise
+    parts = []
+    for page in range(1, MAX_FILE_PAGES + 1):
+        files = gh_request(
+            f"/repos/{repo}/pulls/{pr_number}/files?per_page=100&page={page}"
+        )
+        if not isinstance(files, list) or not files:
+            break
+        for f in files:
+            name = f.get("filename", "")
+            patch = f.get("patch") or "(no patch: binary or too large)"
+            parts.append(f"diff --git a/{name} b/{name}\n{patch}\n")
+    return "".join(parts)
+
+
+def post_review(repo: str, pr_number: int, body: str) -> None:
+    """Update this PR's review comment, or post a new one when there is none
+    or people have rated it: their rating belongs to that run's strategy."""
+    existing, rated = find_existing_review(repo, pr_number)
+    if existing and not rated:
         gh_request(
             f"/repos/{repo}/issues/comments/{existing}",
             method="PATCH",
@@ -149,6 +220,22 @@ Description:
 {meta.get("body") or ""}"""
 
 
+def _fit_files(
+    diff: str, used: int, budget: int, only: set[str] | None = None
+) -> tuple[str, list[str]]:
+    """File diffs (in order, optionally only some paths) that fit in budget
+    after `used` tokens, and the paths left out."""
+    kept, omitted = [], []
+    for path, text in backends.split_diff(diff):
+        tokens = backends.estimate_tokens(text)
+        if (only is None or path in only) and used + tokens <= budget:
+            kept.append(text)
+            used += tokens
+        else:
+            omitted.append(path)
+    return "".join(kept), omitted
+
+
 def claude_prompt(
     context: str,
     diff: str,
@@ -156,37 +243,34 @@ def claude_prompt(
     digest_mode: bool,
     budget: int,
 ) -> tuple[str, list[str]]:
-    """The Claude prompt, and the files left out of it (digest mode only)."""
+    """The Claude prompt, and the files left out of it to stay in budget."""
     parts = [context]
-    omitted: list[str] = []
     if first and digest_mode:
         parts.append(
             "## Per-file digest from the first pass\n\n"
             + json.dumps(first.digest, indent=1)
         )
-        flagged = set(first.files_of_interest) | {
-            c.get("file", "") for c in first.candidates
-        }
-        used = backends.estimate_tokens("\n".join(parts)) + 4_000
-        kept = []
-        for path, text in backends.split_diff(diff):
-            if path in flagged and used + backends.estimate_tokens(text) <= budget:
-                kept.append(text)
-                used += backends.estimate_tokens(text)
-            else:
-                omitted.append(path)
-        parts.append(
-            "## Diff of the flagged files\n\nThe full diff is too large to include. "
-            "Files not shown here are covered only by the digest above.\n\n"
-            f"```diff\n{''.join(kept)}\n```"
-        )
-    else:
-        parts.append(f"## Diff\n\n```diff\n{diff}\n```")
     if first:
         parts.append(
             "## First-pass candidates (from a cheaper model; grade each one)\n\n"
             + json.dumps(first.candidates, indent=1)
         )
+    used = backends.estimate_tokens("\n\n".join(parts + [TASK])) + 4_000
+    if first and digest_mode:
+        flagged = set(first.files_of_interest) | {
+            c.get("file", "") for c in first.candidates
+        }
+        kept, omitted = _fit_files(diff, used, budget, only=flagged)
+        heading = (
+            "## Diff of the flagged files\n\nThe full diff is too large to include. "
+            "Files not shown here are covered only by the digest above."
+        )
+    else:
+        kept, omitted = _fit_files(diff, used, budget)
+        heading = "## Diff"
+        if omitted:
+            heading += "\n\nSome files were left out to fit the review budget."
+    parts.insert(1, f"{heading}\n\n```diff\n{kept}\n```")
     parts.append(TASK)
     return "\n\n".join(parts), omitted
 
@@ -214,14 +298,22 @@ def render_findings(findings: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _escape_markers(text: str) -> str:
+    return text.replace("<!--", "&lt;!--")
+
+
 def render(
     pr_number: int,
     decision: strategy.Decision,
     metrics: strategy.RunMetrics,
     body: str,
     notes: list[str],
-    sdlc_ref: str,
+    sdlc_source: str,
 ) -> str:
+    # Model output can quote the PR author's text; keep it from forging the
+    # hidden markers below.
+    body = _escape_markers(body)
+    notes = [_escape_markers(n) for n in notes]
     footer = [
         f"Strategy: `{decision.strategy}` ({decision.reason})",
         "Models: " + ", ".join(f"{k} `{v}`" for k, v in metrics.models.items()),
@@ -234,7 +326,7 @@ def render(
             f"Claude added {metrics.claude_new}"
         )
     cost = f"Claude cost ~${metrics.cost_usd:.3f} · " if reviewed else ""
-    footer.append(f"{cost}{metrics.seconds:.0f}s · SDLC ref `{sdlc_ref}`")
+    footer.append(f"{cost}{metrics.seconds:.0f}s · SDLC from {sdlc_source}")
     footer.append(
         "React 👍 or 👎 on this comment: ratings steer which strategy later reviews use."
     )
@@ -294,14 +386,14 @@ def claude_step(
 ) -> str:
     """Run the Claude review, record how the first pass held up, and return
     the review body."""
-    prompt, omitted = claude_prompt(context, diff, first, decision.digest_mode, budget)
-    if not first and backends.estimate_tokens(prompt) > budget:
-        notes.append(
-            "The diff is over the review budget; this review may be incomplete."
-        )
+    digest = bool(first and decision.digest_mode)
+    prompt, omitted = claude_prompt(context, diff, first, digest, budget)
     if omitted:
         names = ", ".join(f"`{p}`" for p in omitted)
-        notes.append(f"Reviewed from the digest only ({len(omitted)} files): {names}")
+        what = (
+            "Reviewed from the digest only" if digest else "Not reviewed (over budget)"
+        )
+        notes.append(f"{what} ({len(omitted)} files): {names}")
     review = backends.claude_review(prompt)
     result = review.result
     metrics.models["review"] = review.model
@@ -327,14 +419,25 @@ def claude_step(
     return body
 
 
-def run(pr_number: int, repo: str, sdlc_ref: str, dry_run: bool) -> None:
+def first_pass_only(first: backends.FirstPass, why: str) -> str:
+    return (
+        f"**First pass only ({why}); findings are unverified.**\n\n"
+        + render_findings(first.candidates)
+    )
+
+
+def run(
+    pr_number: int,
+    repo: str,
+    sdlc_ref: str,
+    dry_run: bool,
+    force_strategy: str = "",
+) -> None:
     budget = int(os.environ.get("CLAUDE_DIFF_BUDGET_TOKENS", DEFAULT_CLAUDE_BUDGET))
     meta = gh_request(f"/repos/{repo}/pulls/{pr_number}")
-    diff = gh_request(
-        f"/repos/{repo}/pulls/{pr_number}", accept="application/vnd.github.diff"
-    )
+    diff = fetch_diff(repo, pr_number)
     diff_tokens = backends.estimate_tokens(diff)
-    history, existing = review_history(repo, pr_number)
+    history = review_history(repo, pr_number)
     decision = strategy.choose_strategy(
         history,
         have_azure=backends.have_azure(),
@@ -343,12 +446,20 @@ def run(pr_number: int, repo: str, sdlc_ref: str, dry_run: bool) -> None:
         claude_budget_tokens=budget,
         seed=f"{repo}#{pr_number}@{meta.get('head', {}).get('sha', '')}",
     )
+    if force_strategy:
+        decision = strategy.Decision(
+            force_strategy,
+            "forced with --strategy",
+            digest_mode=decision.digest_mode
+            and force_strategy == strategy.AZURE_THEN_CLAUDE,
+        )
     print(f"Strategy: {decision.strategy} ({decision.reason})", file=sys.stderr)
     if decision.strategy == strategy.SKIP:
         print("No model credentials configured; skipping the review.", file=sys.stderr)
         return
 
-    context = pr_context(fetch_sdlc_principles(sdlc_ref), meta)
+    sdlc, sdlc_source = fetch_sdlc_principles(sdlc_ref)
+    context = pr_context(sdlc, meta)
     metrics = strategy.RunMetrics(
         strategy=decision.strategy,
         diff_tokens=diff_tokens,
@@ -359,19 +470,25 @@ def run(pr_number: int, repo: str, sdlc_ref: str, dry_run: bool) -> None:
     decision, first = first_pass_step(decision, metrics, notes, context, diff)
     if decision.strategy == strategy.AZURE_ONLY:
         assert first is not None
-        body = (
-            "**First pass only (no Anthropic key configured); findings are "
-            "unverified.**\n\n" + render_findings(first.candidates)
-        )
+        body = first_pass_only(first, "no Anthropic credentials configured")
     else:
-        body = claude_step(decision, metrics, notes, context, diff, first, budget)
+        try:
+            body = claude_step(decision, metrics, notes, context, diff, first, budget)
+        except Exception as e:  # keep the first pass's work if Claude fails
+            if first is None:
+                raise
+            name = type(e).__name__
+            print(f"Claude review failed ({name}: {e})", file=sys.stderr)
+            body = first_pass_only(first, f"the Claude review failed ({name})")
+            metrics.strategy = strategy.AZURE_ONLY
+            decision = strategy.Decision(strategy.AZURE_ONLY, f"Claude failed ({name})")
     metrics.seconds = time.monotonic() - start
 
-    comment = render(pr_number, decision, metrics, body, notes, sdlc_ref)
+    comment = render(pr_number, decision, metrics, body, notes, sdlc_source)
     if dry_run:
         print(comment)
     else:
-        post_review(repo, pr_number, comment, existing)
+        post_review(repo, pr_number, comment)
         print(f"Posted review on PR #{pr_number}", file=sys.stderr)
 
 
@@ -383,6 +500,11 @@ def main() -> None:
     parser.add_argument(
         "--dry-run", action="store_true", help="Print the review instead of posting it"
     )
+    parser.add_argument(
+        "--strategy",
+        choices=[strategy.AZURE_THEN_CLAUDE, strategy.CLAUDE_ONLY, strategy.AZURE_ONLY],
+        help="Override the learned choice (for manual runs)",
+    )
     args = parser.parse_args()
     if not args.pr:
         parser.error("--pr or PR_NUMBER required")
@@ -390,7 +512,7 @@ def main() -> None:
         parser.error("--repo or GITHUB_REPOSITORY required")
     if not os.environ.get("GITHUB_TOKEN"):
         parser.error("GITHUB_TOKEN required (it also reads the PR)")
-    run(args.pr, args.repo, args.sdlc_ref, args.dry_run)
+    run(args.pr, args.repo, args.sdlc_ref, args.dry_run, args.strategy or "")
 
 
 if __name__ == "__main__":

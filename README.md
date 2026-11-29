@@ -240,8 +240,10 @@ Every PR gets a review comment from `agents/pr_review.py`
 lists candidate findings, and Claude writes the review and grades each one.
 The agent tracks how useful the first pass is, and how people rate reviews
 with 👍/👎, to choose its strategy. See [`agents/README.md`](agents/README.md).
-It needs the `ANTHROPIC_API_KEY`, `AZURE_OPENAI_ENDPOINT` and
-`AZURE_OPENAI_API_KEY` secrets. With neither model's key set, it skips.
+Claude access is keyless: Workload Identity Federation, set up per repo by
+pcioasis-ops `anthropic/wif-pr-review.py`. Azure needs the
+`AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` secrets. With neither model
+available, the review skips.
 
 ## Agentic Flows
 
