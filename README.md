@@ -10,7 +10,7 @@ Canonical base template for Python services in the `pci-tamper-protect` organiza
 - **dotenvx** encrypted env files committed to git (`.env.dev` / `.env.stg` / `.env.prd`)
 - **GCP Cloud Run** deployment via `deploy/cloudrun/deploy.sh`
 - **GitHub Actions** CI/CD (`.github/workflows/ci.yml` + `deploy.yml`)
-- **SDLC review agent** (`agents/sdlc_review.py`) using Claude API
+- **PR review agent** (`agents/pr_review.py`): Azure first pass + Claude review on every PR
 - **OpenTelemetry** tracing wired for GCP Cloud Trace
 - **ptp-shared-lib** integration for shared data models and utilities
 - pytest, Black, isort, flake8, mypy, pre-commit
@@ -45,7 +45,9 @@ python-flask-template/
 │   └── routes.py           # APIRouter
 ├── agents/                 # Agentic workflow scripts
 │   ├── README.md
-│   └── sdlc_review.py      # SDLC compliance reviewer (Claude API)
+│   ├── pr_review.py        # PR review (Azure first pass + Claude)
+│   ├── review_backends.py  # model calls
+│   └── review_strategy.py  # strategy choice + self-evaluation
 ├── deploy/
 │   └── cloudrun/
 │       ├── deploy.sh               # Build → push → deploy
@@ -233,13 +235,15 @@ Do not duplicate models or utilities that belong in `ptp-shared-lib`.
 
 ## SDLC Review Agent
 
-The SDLC review agent lives in `pcioasis-ops/agents/` (general-purpose, shared across all repos):
-
-```bash
-export ANTHROPIC_API_KEY=your_key
-python path/to/pcioasis-ops/agents/sdlc_review.py --repo-path .
-python path/to/pcioasis-ops/agents/sdlc_review.py --repo-path ../other-service --output-format json
-```
+Every PR gets a review comment from `agents/pr_review.py`
+(`.github/workflows/pr-review.yml`). An Azure OpenAI first pass, on credits,
+lists candidate findings, and Claude writes the review and grades each one.
+The agent tracks how useful the first pass is, and how people rate reviews
+with 👍/👎, to choose its strategy. See [`agents/README.md`](agents/README.md).
+Claude access is keyless: Workload Identity Federation, set up per repo by
+pcioasis-ops `anthropic/wif-pr-review.py`. Azure needs the
+`AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` secrets. With neither model
+available, the review skips.
 
 ## Agentic Flows
 
