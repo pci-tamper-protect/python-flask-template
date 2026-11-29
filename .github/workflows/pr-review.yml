@@ -6,7 +6,11 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: write  # post and update the review comment
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   review:
@@ -20,11 +24,17 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install anthropic
+        run: pip install anthropic==2.14.0 openai==3.60.0
 
+      # Azure (on credits) does the first pass and large diffs; Claude writes
+      # the review. A missing key narrows the strategy; with neither, the job
+      # skips. See agents/review_strategy.py.
       - name: Run SDLC PR review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_REVIEW_DEPLOYMENT: ${{ vars.AZURE_REVIEW_DEPLOYMENT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
