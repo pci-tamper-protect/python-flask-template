@@ -185,8 +185,26 @@ Sets up Workload Identity Federation, Artifact Registry permissions, and GitHub 
 | GET | `/api/health` | Liveness check |
 | GET | `/api/ready` | Readiness check (add downstream checks here) |
 | GET | `/api/hello` | Hello world (`?name=Alice`) |
+| GET | `/api/me` | Caller's account and user (Firebase ID token required) |
+| POST | `/api/notes` | Example authenticated write (`{"text": "..."}`) |
 
 All responses are JSON. Error responses: `{"error": "<message>"}`.
+
+### Authentication
+
+Protect user routes with `ptp_shared_lib.auth.require_firebase_auth()`; see
+`/api/me` and `/api/notes` in `app/routes.py`. It verifies the Firebase ID token
+in `Authorization: Bearer <token>` (signature, expiry, and a project in
+`FIREBASE_AUTH_PROJECTS`) and sets `g.auth_context`:
+
+- `ctx.account_id`: the tenant. Scope every query to it.
+- `ctx.author`: use for `created_by` / `updated_by`. It names the admin when an
+  admin is acting as the customer (`admin@x (act-as)`).
+- `ctx.audit_fields()`: add to audit and business-event logs.
+
+Writes (anything but GET/HEAD/OPTIONS) return 403 for a read-only act-as
+session. Don't decode tokens yourself. `tests/test_auth.py` shows how to test
+these routes without real tokens.
 
 ## Key Config Variables
 
@@ -198,6 +216,7 @@ All responses are JSON. Error responses: `{"error": "<message>"}`.
 | `PORT` | Server port | `5000` |
 | `CORS_ORIGINS` | Allowed origins (comma-separated) | `*` (dev only) |
 | `LOG_LEVEL` | Logging level | `INFO` |
+| `FIREBASE_AUTH_PROJECTS` | Firebase projects whose ID tokens are accepted (comma-separated). Unset rejects every authenticated request | — |
 
 ## Shared Libraries & Ops
 
