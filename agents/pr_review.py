@@ -5,12 +5,11 @@ Reviews a PR diff against the org's SDLC practices (docs/SDLC.md in
 pcioasis-ops, or this repo's copy) and posts the review as one PR comment,
 updated on each push. It comments only: it never approves a PR.
 
-Two models share the work (see review_strategy.py for how it picks):
-  - Azure OpenAI, on credits, does the first pass and anything large: it
-    reads the whole diff and lists candidate findings.
-  - Claude writes the review and confirms or rejects each candidate.
-Each comment records its run's metrics; later runs use them, plus the 👍/👎
-people leave on reviews, to decide whether the Azure pass is worth running.
+Azure OpenAI, on free credits, reviews every PR. Claude (paid) runs only when
+the Azure pass scores as high-value, or for a small exploration share; it then
+confirms or rejects Azure's findings and adds what Azure missed. See
+review_strategy.py. Each comment records its run's metrics, which pcioasis-ops
+agents/review_usage.py reads to report spend and tune the threshold.
 
 Usage:
     python agents/pr_review.py --pr 42 [--dry-run]
@@ -27,6 +26,7 @@ Env vars (any missing model credential just narrows the strategy; none skips):
     SDLC_REF (pcioasis-ops ref for SDLC.md, default main)
     CLAUDE_DIFF_BUDGET_TOKENS (default 150000): bigger diffs go to Claude as
       Azure's digest plus the flagged files
+    REVIEW_ESCALATE_THRESHOLD (default 1.0), REVIEW_EXPLORE_PERCENT (default 10)
 """
 
 from __future__ import annotations
@@ -54,7 +54,6 @@ DEFAULT_CLAUDE_BUDGET = 150_000
 # Only the workflow's own comments count: anyone can write a comment that
 # contains the markers.
 BOT_LOGIN = "github-actions[bot]"
-HISTORY_PAGES = 5  # pages of 100 repo comments searched for past reviews
 
 
 # --------------------------------------------------------------------------
@@ -108,9 +107,9 @@ def _from_bot(comment: dict) -> bool:
     return (comment.get("user") or {}).get("login") == BOT_LOGIN
 
 
-def find_existing_review(repo: str, pr_number: int) -> tuple[int | None, bool]:
-    """This workflow's latest review comment on the PR, and whether anyone
-    has rated it (reacted 👍/👎)."""
+def find_existing_review(repo: str, pr_number: int) -> tuple[int | None, bool, str]:
+    """This workflow's latest review comment on the PR: (id, whether anyone
+    rated it with 👍/👎, body)."""
     marker = PR_MARKER.format(pr=pr_number)
     latest: dict | None = None
     page = 1
@@ -125,34 +124,10 @@ def find_existing_review(repo: str, pr_number: int) -> tuple[int | None, bool]:
                 latest = comment
         page += 1
     if latest is None:
-        return None, False
+        return None, False, ""
     reactions = latest.get("reactions") or {}
     rated = int(reactions.get("+1", 0)) + int(reactions.get("-1", 0)) > 0
-    return int(latest["id"]), rated
-
-
-def review_history(repo: str, pr_number: int) -> list[strategy.RunMetrics]:
-    """Metrics of this workflow's recent reviews on other PRs, newest first."""
-    history = []
-    own_pr = f"/issues/{pr_number}"
-    for page in range(1, HISTORY_PAGES + 1):
-        comments = gh_request(
-            f"/repos/{repo}/issues/comments?sort=created&direction=desc"
-            f"&per_page=100&page={page}"
-        )
-        if not isinstance(comments, list) or not comments:
-            break
-        for comment in comments:
-            if not _from_bot(comment):
-                continue
-            if (comment.get("issue_url") or "").endswith(own_pr):
-                continue
-            metrics = strategy.parse_metrics(
-                comment.get("body") or "", comment.get("reactions")
-            )
-            if metrics:
-                history.append(metrics)
-    return history
+    return int(latest["id"]), rated, latest.get("body") or ""
 
 
 MAX_FILE_PAGES = 30  # the files API returns at most 3000 files
@@ -184,11 +159,10 @@ def fetch_diff(repo: str, pr_number: int) -> str:
     return "".join(parts)
 
 
-def post_review(repo: str, pr_number: int, body: str) -> None:
-    """Update this PR's review comment, or post a new one when there is none
-    or people have rated it: their rating belongs to that run's strategy."""
-    existing, rated = find_existing_review(repo, pr_number)
-    if existing and not rated:
+def post_review(repo: str, pr_number: int, body: str, existing: int | None) -> None:
+    """Update the PR's review comment, or post a new one when existing is
+    None."""
+    if existing:
         gh_request(
             f"/repos/{repo}/issues/comments/{existing}",
             method="PATCH",
@@ -319,6 +293,10 @@ def render(
         "Models: " + ", ".join(f"{k} `{v}`" for k, v in metrics.models.items()),
     ]
     reviewed = "review" in metrics.models
+    if "first pass" in metrics.models:
+        footer.append(
+            f"Value score {metrics.azure_score:.2f} (threshold {metrics.threshold:.2f})"
+        )
     if metrics.candidates and reviewed:
         footer.append(
             f"First pass: {metrics.candidates} candidates, "
@@ -327,9 +305,7 @@ def render(
         )
     cost = f"Claude cost ~${metrics.cost_usd:.3f} · " if reviewed else ""
     footer.append(f"{cost}{metrics.seconds:.0f}s · SDLC from {sdlc_source}")
-    footer.append(
-        "React 👍 or 👎 on this comment: ratings steer which strategy later reviews use."
-    )
+    footer.append("React 👍 or 👎 on this comment: ratings feed the escalation tuning.")
     note_text = "".join(f"\n> {n}" for n in notes)
     header = f"{PR_MARKER.format(pr=pr_number)}\n## SDLC review\n{note_text}"
     return (
@@ -345,34 +321,21 @@ def render(
 
 
 def first_pass_step(
-    decision: strategy.Decision,
-    metrics: strategy.RunMetrics,
-    notes: list[str],
-    context: str,
-    diff: str,
-) -> tuple[strategy.Decision, backends.FirstPass | None]:
-    """Run the Azure pass if the strategy calls for it. On failure (with
-    Claude available) fall back to Claude alone."""
-    if decision.strategy not in (strategy.AZURE_THEN_CLAUDE, strategy.AZURE_ONLY):
-        return decision, None
+    metrics: strategy.RunMetrics, notes: list[str], context: str, diff: str
+) -> backends.FirstPass | None:
+    """The Azure pass, or None if it failed."""
     try:
         first = backends.azure_first_pass(context, diff)
-    except Exception as e:  # any Azure failure: fall back to Claude alone
-        if decision.strategy == strategy.AZURE_ONLY:
-            raise
-        name = type(e).__name__
-        print(f"Azure first pass failed ({name}: {e}); Claude only", file=sys.stderr)
-        metrics.strategy = strategy.CLAUDE_ONLY
-        return (
-            strategy.Decision(strategy.CLAUDE_ONLY, f"Azure pass failed ({name})"),
-            None,
-        )
+    except Exception as e:  # any Azure failure: Claude may still review
+        print(f"Azure first pass failed ({type(e).__name__}: {e})", file=sys.stderr)
+        return None
     metrics.models["first pass"] = first.model
     metrics.candidates = len(first.candidates)
+    metrics.azure_score = strategy.value_score(first.candidates)
     if first.truncated_files:
         cut = ", ".join(f"`{p}`" for p in first.truncated_files)
         notes.append(f"Cut to fit the first pass: {cut}")
-    return decision, first
+    return first
 
 
 def claude_step(
@@ -384,8 +347,8 @@ def claude_step(
     first: backends.FirstPass | None,
     budget: int,
 ) -> str:
-    """Run the Claude review, record how the first pass held up, and return
-    the review body."""
+    """Run the Claude review, record what it added over the first pass, and
+    return the review body."""
     digest = bool(first and decision.digest_mode)
     prompt, omitted = claude_prompt(context, diff, first, digest, budget)
     if omitted:
@@ -400,9 +363,12 @@ def claude_step(
     metrics.cost_usd = review.cost_usd
     verdicts = result.get("first_pass_verdicts", [])
     findings = result.get("findings", [])
+    new = [f for f in findings if not f.get("first_pass_id")]
     metrics.confirmed = sum(v.get("verdict") == "confirmed" for v in verdicts)
     metrics.rejected = sum(v.get("verdict") == "rejected" for v in verdicts)
-    metrics.claude_new = sum(not f.get("first_pass_id") for f in findings)
+    metrics.claude_new = len(new)
+    metrics.new_critical = sum(f.get("severity") == "CRITICAL" for f in new)
+    metrics.new_warn = sum(f.get("severity") == "WARN" for f in new)
     recommendation = result.get("recommendation", "comment").replace("_", " ")
     body = (
         f"**Summary:** {result.get('summary', '')}\n\n"
@@ -421,9 +387,48 @@ def claude_step(
 
 def first_pass_only(first: backends.FirstPass, why: str) -> str:
     return (
-        f"**First pass only ({why}); findings are unverified.**\n\n"
+        f"**Azure review ({why}); findings are not verified by Claude.**\n\n"
         + render_findings(first.candidates)
     )
+
+
+def decide(
+    first: backends.FirstPass | None,
+    metrics: strategy.RunMetrics,
+    seed: str,
+    diff_tokens: int,
+    budget: int,
+    force_strategy: str,
+) -> strategy.Decision:
+    """Whether to spend Claude tokens on this PR."""
+    threshold, explore_percent = strategy.escalation_settings()
+    metrics.threshold = threshold
+    metrics.explore_percent = explore_percent
+    have_claude = backends.have_claude()
+    if first is None:
+        if not have_claude:
+            raise RuntimeError("Azure pass failed and no Claude credentials")
+        decision = strategy.Decision(
+            strategy.CLAUDE_ONLY, "Azure pass failed: Claude only"
+        )
+    else:
+        decision = strategy.escalation(
+            metrics.azure_score,
+            have_claude=have_claude,
+            threshold=threshold,
+            explore_percent=explore_percent,
+            seed=seed,
+            diff_tokens=diff_tokens,
+            claude_budget_tokens=budget,
+        )
+    if force_strategy:
+        decision = strategy.Decision(
+            force_strategy,
+            "forced with --strategy",
+            digest_mode=diff_tokens > budget
+            and force_strategy == strategy.AZURE_THEN_CLAUDE,
+        )
+    return decision
 
 
 def run(
@@ -437,58 +442,64 @@ def run(
     meta = gh_request(f"/repos/{repo}/pulls/{pr_number}")
     diff = fetch_diff(repo, pr_number)
     diff_tokens = backends.estimate_tokens(diff)
-    history = review_history(repo, pr_number)
-    decision = strategy.choose_strategy(
-        history,
+    start_decision = strategy.initial_strategy(
         have_azure=backends.have_azure(),
         have_claude=backends.have_claude(),
         diff_tokens=diff_tokens,
         claude_budget_tokens=budget,
-        seed=f"{repo}#{pr_number}@{meta.get('head', {}).get('sha', '')}",
     )
-    if force_strategy:
-        decision = strategy.Decision(
-            force_strategy,
-            "forced with --strategy",
-            digest_mode=decision.digest_mode
-            and force_strategy == strategy.AZURE_THEN_CLAUDE,
-        )
-    print(f"Strategy: {decision.strategy} ({decision.reason})", file=sys.stderr)
-    if decision.strategy == strategy.SKIP:
+    if start_decision.strategy == strategy.SKIP:
         print("No model credentials configured; skipping the review.", file=sys.stderr)
         return
 
     sdlc, sdlc_source = fetch_sdlc_principles(sdlc_ref)
     context = pr_context(sdlc, meta)
     metrics = strategy.RunMetrics(
-        strategy=decision.strategy,
-        diff_tokens=diff_tokens,
-        digest_mode=decision.digest_mode,
+        strategy=start_decision.strategy, diff_tokens=diff_tokens
     )
     notes: list[str] = []
     start = time.monotonic()
-    decision, first = first_pass_step(decision, metrics, notes, context, diff)
+    first = None
+    if start_decision.strategy == strategy.AZURE_ONLY:
+        first = first_pass_step(metrics, notes, context, diff)
+    seed = f"{repo}#{pr_number}@{meta.get('head', {}).get('sha', '')}"
+    decision = decide(first, metrics, seed, diff_tokens, budget, force_strategy)
+    print(f"Strategy: {decision.strategy} ({decision.reason})", file=sys.stderr)
+    metrics.strategy = decision.strategy
+    metrics.digest_mode = decision.digest_mode
+    metrics.explored = decision.explored
+    metrics.escalated = decision.strategy == strategy.AZURE_THEN_CLAUDE
+
     if decision.strategy == strategy.AZURE_ONLY:
         assert first is not None
-        body = first_pass_only(first, "no Anthropic credentials configured")
+        body = first_pass_only(first, decision.reason)
     else:
         try:
             body = claude_step(decision, metrics, notes, context, diff, first, budget)
-        except Exception as e:  # keep the first pass's work if Claude fails
+        except Exception as e:  # keep the Azure review if Claude fails or is capped
             if first is None:
                 raise
             name = type(e).__name__
             print(f"Claude review failed ({name}: {e})", file=sys.stderr)
             body = first_pass_only(first, f"the Claude review failed ({name})")
             metrics.strategy = strategy.AZURE_ONLY
+            metrics.escalated = False
+            metrics.claude_error = name
             decision = strategy.Decision(strategy.AZURE_ONLY, f"Claude failed ({name})")
     metrics.seconds = time.monotonic() - start
 
+    # Replace this PR's review in place, carrying the earlier runs' spend, unless
+    # people rated it: then the rating stays with that run and a new one starts.
+    existing, rated, old_body = find_existing_review(repo, pr_number)
+    old = strategy.parse_metrics(old_body) if existing and not rated else None
+    if old:
+        metrics.prior_runs = old.prior_runs + 1
+        metrics.prior_cost_usd = round(old.prior_cost_usd + old.cost_usd, 4)
     comment = render(pr_number, decision, metrics, body, notes, sdlc_source)
     if dry_run:
         print(comment)
     else:
-        post_review(repo, pr_number, comment)
+        post_review(repo, pr_number, comment, None if rated else existing)
         print(f"Posted review on PR #{pr_number}", file=sys.stderr)
 
 
@@ -503,7 +514,7 @@ def main() -> None:
     parser.add_argument(
         "--strategy",
         choices=[strategy.AZURE_THEN_CLAUDE, strategy.CLAUDE_ONLY, strategy.AZURE_ONLY],
-        help="Override the learned choice (for manual runs)",
+        help="Override the escalation decision (for manual runs)",
     )
     args = parser.parse_args()
     if not args.pr:
